@@ -2,10 +2,12 @@ package com.getcursor.plugins.zip;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -17,6 +19,7 @@ import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginCall;
 import java.io.ByteArrayInputStream;
@@ -26,11 +29,14 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Random;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
+import org.json.JSONObject;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -94,6 +100,126 @@ public class ZipPluginTest {
         PluginCall call = createCall("sourcePath", nonExistentFile, zipFile);
         zipPlugin.zip(call);
         verify(call).reject("Source path does not exist");
+    }
+
+    @Test
+    public void testZipRejectsSameSourceAndDestination() throws IOException {
+        File file = testFolder.newFile("same.txt");
+        Files.write(file.toPath(), "original".getBytes(StandardCharsets.UTF_8));
+        // 表記が違っても同じファイルを指すパス
+        File alias = new File(testFolder.newFolder("sub"), "../same.txt");
+
+        for (File destination : new File[] { file, alias }) {
+            PluginCall call = createCall("sourcePath", file, destination);
+            zipPlugin.zip(call);
+            verify(call).reject("Source path and destination path must be different");
+            verify(call, never()).resolve(any(JSObject.class));
+            assertEquals("original", read(file));
+        }
+    }
+
+    @Test
+    public void testZipRejectsNonStringFiles() throws IOException {
+        File sourceDir = testFolder.newFolder("source");
+        Files.write(new File(sourceDir, "test.txt").toPath(), "content".getBytes(StandardCharsets.UTF_8));
+        File zipFile = new File(testFolder.getRoot(), "test.zip");
+
+        for (Object invalid : new Object[] { 1, JSONObject.NULL }) {
+            JSArray files = new JSArray();
+            files.put("test.txt");
+            files.put(invalid);
+            PluginCall call = createCall("sourcePath", sourceDir, zipFile);
+            when(call.getArray("files")).thenReturn(files);
+
+            zipPlugin.zip(call);
+            verify(call).reject("Error parsing files array: all elements must be strings");
+            verify(call, never()).resolve(any(JSObject.class));
+            assertFalse("Zip file should not be created", zipFile.exists());
+        }
+    }
+
+    @Test
+    public void testZipOnlySpecifiedFiles() throws IOException {
+        File sourceDir = testFolder.newFolder("source");
+        assertTrue(new File(sourceDir, "sub").mkdirs());
+        for (String name : new String[] { "a.txt", "b.txt", "sub/c.txt" }) {
+            Files.write(new File(sourceDir, name).toPath(), name.getBytes(StandardCharsets.UTF_8));
+        }
+        File zipFile = new File(testFolder.getRoot(), "test.zip");
+        JSArray files = new JSArray();
+        files.put("a.txt");
+        files.put("sub/c.txt");
+        files.put("missing.txt");
+
+        PluginCall call = createCall("sourcePath", sourceDir, zipFile);
+        when(call.getArray("files")).thenReturn(files);
+        zipPlugin.zip(call);
+        verify(call).resolve(any(JSObject.class));
+        assertEquals(Arrays.asList("a.txt", "sub/c.txt"), entryNames(zipFile));
+    }
+
+    @Test(timeout = 10000)
+    public void testZipSkipsOutputInsideSource() throws IOException {
+        File sourceDir = testFolder.newFolder("source");
+        assertTrue(new File(sourceDir, "sub").mkdirs());
+        // 出力先を先に開くので、書き込みバッファを超える圧縮の効かないデータがないと再現しない
+        byte[] data = new byte[1000000];
+        new Random(1).nextBytes(data);
+        Files.write(new File(sourceDir, "a.bin").toPath(), data);
+        File zipFile = new File(sourceDir, "sub/z.zip");
+
+        // 2回目は前回のZIPファイルが残っている状態
+        for (int i = 0; i < 2; i++) {
+            PluginCall call = createCall("sourcePath", sourceDir, new File(sourceDir, "sub/../sub/z.zip"));
+            zipPlugin.zip(call);
+            verify(call).resolve(any(JSObject.class));
+            assertEquals(Collections.singletonList("a.bin"), entryNames(zipFile));
+        }
+
+        JSArray files = new JSArray();
+        files.put("a.bin");
+        files.put("sub/z.zip");
+        PluginCall call = createCall("sourcePath", sourceDir, zipFile);
+        when(call.getArray("files")).thenReturn(files);
+        zipPlugin.zip(call);
+        verify(call).resolve(any(JSObject.class));
+        assertEquals(Collections.singletonList("a.bin"), entryNames(zipFile));
+    }
+
+    @Test
+    public void testUnzipRejectsCorruptedZip() throws IOException {
+        byte[] valid = Files.readAllBytes(createZip("a.txt", "b.txt").toPath());
+        // 2つ目のエントリのヘッダーが壊れたZIP
+        byte[] damaged = valid.clone();
+        int secondHeader = new String(valid, StandardCharsets.ISO_8859_1).indexOf("PK\u0003\u0004", 1);
+        assertTrue(secondHeader > 0);
+        damaged[secondHeader] = 0;
+        byte[][] corrupted = {
+            "not a zip".getBytes(StandardCharsets.UTF_8),
+            new byte[0],
+            damaged,
+            Arrays.copyOf(valid, valid.length - 30)
+        };
+
+        for (int i = 0; i < corrupted.length; i++) {
+            File zipFile = testFolder.newFile();
+            Files.write(zipFile.toPath(), corrupted[i]);
+            File extractDir = new File(testFolder.getRoot(), "extract");
+
+            PluginCall call = createCall("sourceFile", zipFile, extractDir);
+            zipPlugin.unzip(call);
+            verify(call).reject(startsWith("Error unzipping file: "));
+            verify(call, never()).resolve();
+            assertFalse("Nothing should be written for case " + i, extractDir.exists());
+        }
+    }
+
+    @Test
+    public void testUnzipAllowsEmptyZip() throws IOException {
+        PluginCall call = createCall("sourceFile", createZip(), new File(testFolder.getRoot(), "extract"));
+        zipPlugin.unzip(call);
+        verify(call).resolve();
+        verify(call, never()).reject(anyString());
     }
 
     @Test
@@ -226,7 +352,10 @@ public class ZipPluginTest {
             plugin.zip(call);
         }
         verify(call, never()).reject(anyString());
+        return entryNames(zipFile);
+    }
 
+    private static List<String> entryNames(File zipFile) throws IOException {
         List<String> entryNames = new ArrayList<>();
         try (ZipFile zip = new ZipFile(zipFile)) {
             Collections.list(zip.entries()).forEach(entry -> entryNames.add(entry.getName()));

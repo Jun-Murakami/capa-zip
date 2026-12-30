@@ -54,7 +54,7 @@
     "test:watch": "jest --watch",
     "test:coverage": "jest --coverage",
     "test:ios": "cd ios && xcodebuild test -scheme Plugin -destination 'platform=iOS Simulator,name=iPhone 14'",
-    "test:android": "cd android && .\\gradlew.bat test",
+    "test:android": "cd android && \"./gradlew\" test",
     "test:native": "npm run test:ios && npm run test:android"
   },
   "devDependencies": {

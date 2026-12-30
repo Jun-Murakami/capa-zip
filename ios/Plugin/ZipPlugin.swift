@@ -68,6 +68,10 @@ public class ZipPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
+        // 同じファイルかどうかは文字列で比較するため、表記の違いを吸収した実際のパスに揃える
+        let canonicalSourcePath = canonicalPath(normalizedSourcePath)
+        let canonicalDestPath = canonicalPath(normalizedDestPath)
+
         let files = call.getArray("files", String.self)
         if files == nil, call.getArray("files") != nil {
             // 指定なしとみなすとディレクトリ全体を圧縮してしまうため、エラーにする
@@ -81,39 +85,39 @@ public class ZipPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         // 出力先を開いた時点で元のファイルが空になってしまうため、先に弾く
-        guard normalizedSourcePath != normalizedDestPath else {
+        guard canonicalSourcePath != canonicalDestPath else {
             call.reject("Source path and destination path must be different")
             return
         }
 
         // 単一ファイルの場合は files を無視し、そのファイルだけをファイル名で圧縮
         let source = normalizedSourcePath as NSString
-        let directory = isDirectory.boolValue ? normalizedSourcePath : source.deletingLastPathComponent
+        let directory = isDirectory.boolValue ? canonicalSourcePath : source.deletingLastPathComponent
         let targets: [String]? = isDirectory.boolValue ? files : [source.lastPathComponent]
         if let targets = targets {
             DispatchQueue.global(qos: .userInitiated).async {
-                self.zipFiles(targets, in: directory, to: normalizedDestPath, call: call)
+                self.zipFiles(targets, in: directory, to: canonicalDestPath, call: call)
             }
             return
         }
 
         // 圧縮前に全体のサイズを計算
-        let totalSize = calculateTotalSize(at: normalizedSourcePath)
+        let totalSize = calculateTotalSize(at: canonicalSourcePath)
         var processedSize: UInt64 = 0
         
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let success = SSZipArchive.createZipFile(atPath: normalizedDestPath,
-                                                       withContentsOfDirectory: normalizedSourcePath,
+                let success = SSZipArchive.createZipFile(atPath: canonicalDestPath,
+                                                       withContentsOfDirectory: canonicalSourcePath,
                                                        keepParentDirectory: false,
                                                        compressionLevel: -1,
                                                        password: nil,
                                                        aes: false,
                                                        progressHandler: { (entryNumber, total) in
                     // エントリごとにファイルサイズを加算
-                    if let currentFile = self.fileManager.enumerator(atPath: normalizedSourcePath)?
+                    if let currentFile = self.fileManager.enumerator(atPath: canonicalSourcePath)?
                         .allObjects[Int(entryNumber) - 1] as? String {
-                        let fullPath = (normalizedSourcePath as NSString)
+                        let fullPath = (canonicalSourcePath as NSString)
                             .appendingPathComponent(currentFile)
                         if let attrs = try? self.fileManager.attributesOfItem(atPath: fullPath),
                            attrs[.type] as? FileAttributeType == .typeRegular {
@@ -151,7 +155,7 @@ public class ZipPlugin: CAPPlugin, CAPBridgedPlugin {
             var isDirectory: ObjCBool = false
 
             // 存在しないファイルと、出力先のZIPファイル自身は飛ばす
-            guard path != destinationPath,
+            guard canonicalPath(path) != destinationPath,
                   fileManager.fileExists(atPath: path, isDirectory: &isDirectory) else {
                 continue
             }
@@ -223,16 +227,12 @@ public class ZipPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         
-        // ZIPファイルの合計サイズを取得
-        guard let zipInfo = try? fileManager.attributesOfItem(atPath: normalizedSourcePath),
-              let totalSize = zipInfo[.size] as? UInt64 else {
-            call.reject("Unable to get zip file size")
-            return
-        }
-        
         var processedSize: UInt64 = 0
         
         DispatchQueue.global(qos: .userInitiated).async {
+            // 進捗は展開後のサイズで数えるため、合計もZIPファイル自体のサイズではなく展開後のサイズにする
+            let totalSize = SSZipArchive.payloadSizeForArchive(atPath: normalizedSourcePath, error: nil).uint64Value
+
             do {
                 let success = SSZipArchive.unzipFile(atPath: normalizedSourcePath,
                                                    toDestination: normalizedDestPath,
@@ -291,6 +291,24 @@ public class ZipPlugin: CAPPlugin, CAPBridgedPlugin {
         // 相対パスの処理
         let documentsPath = NSSearchPathForDirectoriesInDomains(.documentDirectory, .userDomainMask, true)[0]
         return (documentsPath as NSString).appendingPathComponent(path)
+    }
+    
+    // "/./" やシンボリックリンクなどの表記の違いを吸収した、実際のパスを返す
+    // まだ存在しないファイルは、親ディレクトリの実際のパスから求める
+    private func canonicalPath(_ path: String) -> String {
+        // SSZipArchiveが書き込むときと同じファイル名の表現(濁点などの正規化)に揃える
+        let path = String(cString: (path as NSString).fileSystemRepresentation)
+        if let resolved = realpath(path, nil) {
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
+
+        guard let resolvedParent = realpath((path as NSString).deletingLastPathComponent, nil) else {
+            return path
+        }
+        defer { free(resolvedParent) }
+        return (String(cString: resolvedParent) as NSString)
+            .appendingPathComponent((path as NSString).lastPathComponent)
     }
     
     // デフォルトのファイルパーミッション設定
