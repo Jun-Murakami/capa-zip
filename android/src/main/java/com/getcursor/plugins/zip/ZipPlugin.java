@@ -71,8 +71,9 @@ public class ZipPlugin extends Plugin {
     private String getContentPathFromUri(Context context, Uri uri) throws Exception {
         try (Cursor cursor = context.getContentResolver().query(uri, null, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) {
-                String displayName = cursor.getString(cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME));
-                File tempFile = new File(context.getCacheDir(), displayName);
+                int nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                String displayName = nameColumn >= 0 ? cursor.getString(nameColumn) : null;
+                File tempFile = new File(context.getCacheDir(), toSafeFileName(displayName));
                 try (InputStream is = context.getContentResolver().openInputStream(uri);
                      FileOutputStream fos = new FileOutputStream(tempFile)) {
                     byte[] buffer = new byte[8192];
@@ -85,6 +86,15 @@ public class ZipPlugin extends Plugin {
             }
         }
         return null;
+    }
+
+    /**
+     * Reduces a display name to its last path segment. The name comes from another app's
+     * ContentProvider, so it may contain "../" to point outside the directory it is joined to.
+     */
+    private static String toSafeFileName(String displayName) {
+        String name = displayName == null ? "" : new File(displayName).getName();
+        return name.isEmpty() || name.equals(".") || name.equals("..") ? "file" : name;
     }
 
     private void addToZip(File file, String fileName, ZipOutputStream zos, byte[] buffer) throws IOException {
@@ -245,10 +255,11 @@ public class ZipPlugin extends Plugin {
                 ZipEntry ze;
                 while ((ze = zis.getNextEntry()) != null) {
                     resolveEntry(destDir, ze);
-                    if (!ze.isDirectory()) {
+                    // The size may be stored after the entry's data, so it is only known once the entry is closed
+                    zis.closeEntry();
+                    if (!ze.isDirectory() && ze.getSize() > 0) {
                         totalSize += ze.getSize();
                     }
-                    zis.closeEntry();
                 }
             }
 

@@ -7,23 +7,35 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import android.content.ContentResolver;
+import android.content.Context;
+import android.database.Cursor;
+import android.net.Uri;
+import android.provider.OpenableColumns;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginCall;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.mockito.MockedStatic;
 
 public class ZipPluginTest {
 
@@ -123,6 +135,103 @@ public class ZipPluginTest {
         verify(call).resolve();
         verify(call, never()).reject(anyString());
         assertEquals("content", read(new File(extractDir, "inside.txt")));
+    }
+
+    @Test
+    public void testUnzipReportsActualTotalSize() throws IOException {
+        // zip() が作るzipでは、サイズはエントリを読み終えるまで分からない
+        File sourceDir = testFolder.newFolder("source");
+        Files.write(new File(sourceDir, "large.bin").toPath(), new byte[20000]);
+        Files.write(new File(sourceDir, "small.bin").toPath(), new byte[1000]);
+        File zipFile = new File(testFolder.getRoot(), "test.zip");
+        zipPlugin.zip(createCall("sourcePath", sourceDir, zipFile));
+
+        List<JSObject> events = new ArrayList<>();
+        ZipPlugin plugin = new ZipPlugin() {
+            @Override
+            protected void notifyListeners(String eventName, JSObject data) {
+                assertEquals("zipProgress", eventName);
+                events.add(data);
+            }
+        };
+        PluginCall call = createCall("sourceFile", zipFile, new File(testFolder.getRoot(), "extract"));
+        plugin.unzip(call);
+        verify(call).resolve();
+
+        assertTrue("Progress should be reported", events.size() > 1);
+        for (JSObject event : events) {
+            assertEquals(21000L, event.optLong("total"));
+        }
+        assertEquals(21000L, events.get(events.size() - 1).optLong("loaded"));
+    }
+
+    @Test
+    public void testContentUriDisplayNameCannotEscapeCache() throws IOException {
+        File cacheDir = testFolder.newFolder("app", "cache");
+        File existingFile = new File(testFolder.newFolder("app", "files"), "existing.txt");
+        Files.write(existingFile.toPath(), "original".getBytes(StandardCharsets.UTF_8));
+
+        List<String> entryNames = zipFromContentUri(cacheDir, 0, "../files/existing.txt");
+
+        assertEquals("original", read(existingFile));
+        assertEquals("content", read(new File(cacheDir, "existing.txt")));
+        assertEquals(Collections.singletonList("existing.txt"), entryNames);
+    }
+
+    @Test
+    public void testContentUriDisplayNameBecomesEntryName() throws IOException {
+        File cacheDir = testFolder.newFolder("cache");
+        assertEquals(Collections.singletonList("photo.jpg"), zipFromContentUri(cacheDir, 0, "photo.jpg"));
+
+        // ファイル名として使えない表示名、null、DISPLAY_NAME列なしの場合は既定の名前になる
+        List<String> fallback = Collections.singletonList("file");
+        assertEquals(fallback, zipFromContentUri(cacheDir, 0, ".."));
+        assertEquals(fallback, zipFromContentUri(cacheDir, 0, ""));
+        assertEquals(fallback, zipFromContentUri(cacheDir, 0, null));
+        assertEquals(fallback, zipFromContentUri(cacheDir, -1, null));
+    }
+
+    /** Zips a content URI whose provider reports the given display name, and returns the zip's entry names. */
+    private List<String> zipFromContentUri(File cacheDir, int nameColumn, String displayName) throws IOException {
+        String uriString = "content://provider/1";
+        Uri uri = mock(Uri.class);
+        when(uri.getScheme()).thenReturn("content");
+
+        Cursor cursor = mock(Cursor.class);
+        when(cursor.moveToFirst()).thenReturn(true);
+        when(cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)).thenReturn(nameColumn);
+        when(cursor.getString(0)).thenReturn(displayName);
+        when(cursor.getString(-1)).thenThrow(new IllegalArgumentException("Invalid column index"));
+
+        ContentResolver resolver = mock(ContentResolver.class);
+        when(resolver.query(uri, null, null, null, null)).thenReturn(cursor);
+        when(resolver.openInputStream(uri)).thenReturn(new ByteArrayInputStream("content".getBytes(StandardCharsets.UTF_8)));
+
+        Context context = mock(Context.class);
+        when(context.getContentResolver()).thenReturn(resolver);
+        when(context.getCacheDir()).thenReturn(cacheDir);
+        ZipPlugin plugin = new ZipPlugin() {
+            @Override
+            public Context getContext() {
+                return context;
+            }
+        };
+
+        File zipFile = testFolder.newFile();
+        PluginCall call = mock(PluginCall.class);
+        when(call.getString("sourcePath")).thenReturn(uriString);
+        when(call.getString("destinationPath")).thenReturn(zipFile.getAbsolutePath());
+        try (MockedStatic<Uri> uriStatic = mockStatic(Uri.class)) {
+            uriStatic.when(() -> Uri.parse(uriString)).thenReturn(uri);
+            plugin.zip(call);
+        }
+        verify(call, never()).reject(anyString());
+
+        List<String> entryNames = new ArrayList<>();
+        try (ZipFile zip = new ZipFile(zipFile)) {
+            Collections.list(zip.entries()).forEach(entry -> entryNames.add(entry.getName()));
+        }
+        return entryNames;
     }
 
     private File createZip(String... entryNames) throws IOException {
