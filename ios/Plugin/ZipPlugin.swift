@@ -75,13 +75,24 @@ public class ZipPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
-        // files は sourcePath がディレクトリのときだけ有効
         var isDirectory: ObjCBool = false
-        if let files = files,
-           fileManager.fileExists(atPath: normalizedSourcePath, isDirectory: &isDirectory),
-           isDirectory.boolValue {
+        guard fileManager.fileExists(atPath: normalizedSourcePath, isDirectory: &isDirectory) else {
+            call.reject("Source path does not exist")
+            return
+        }
+        // 出力先を開いた時点で元のファイルが空になってしまうため、先に弾く
+        guard normalizedSourcePath != normalizedDestPath else {
+            call.reject("Source path and destination path must be different")
+            return
+        }
+
+        // 単一ファイルの場合は files を無視し、そのファイルだけをファイル名で圧縮
+        let source = normalizedSourcePath as NSString
+        let directory = isDirectory.boolValue ? normalizedSourcePath : source.deletingLastPathComponent
+        let targets: [String]? = isDirectory.boolValue ? files : [source.lastPathComponent]
+        if let targets = targets {
             DispatchQueue.global(qos: .userInitiated).async {
-                self.zipFiles(files, in: normalizedSourcePath, to: normalizedDestPath, call: call)
+                self.zipFiles(targets, in: directory, to: normalizedDestPath, call: call)
             }
             return
         }
