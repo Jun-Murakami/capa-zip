@@ -1,6 +1,6 @@
-import { Zip } from 'capa-zip';
 import { Filesystem, Directory, Encoding } from '@capacitor/filesystem';
 import { SplashScreen } from '@capacitor/splash-screen';
+import { Zip } from 'capa-zip';
 
 interface ZipProgress {
   loaded: number;
@@ -132,7 +132,7 @@ window.customElements.define(
               });
               statusEl.textContent = 'Removed existing test-files directory';
             }
-          } catch (e) {
+          } catch {
             // Ignore if directory doesn't exist
             console.log('test-files directory does not exist');
           }
@@ -213,7 +213,7 @@ window.customElements.define(
               uri: uri.uri,
               stat
             };
-          } catch (statError) {
+          } catch {
             // ファイルが存在しない場合でもURIは返す
             console.log(`- File/Directory does not exist yet`);
             return {

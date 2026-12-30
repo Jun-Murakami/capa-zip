@@ -1,6 +1,6 @@
 {
   "name": "capa-zip",
-  "version": "8.0.1",
+  "version": "9.0.0",
   "description": "A Capacitor plugin for zip/unzip operations",
   "main": "dist/plugin.cjs.js",
   "module": "dist/esm/index.js",
@@ -9,6 +9,7 @@
   "files": [
     "android/src/main/",
     "android/build.gradle",
+    "android/proguard-rules.pro",
     "dist/",
     "ios/Plugin",
     "Package.swift",
@@ -33,12 +34,12 @@
   ],
   "scripts": {
     "verify": "npm run verify:ios && npm run verify:android && npm run verify:web",
-    "verify:ios": "xcodebuild -scheme CordovaCapZip -destination generic/platform=iOS",
+    "verify:ios": "xcodebuild build -scheme CapaZip -destination generic/platform=iOS",
     "verify:android": "cd android && ./gradlew clean build test && cd ..",
     "verify:web": "npm run build",
     "lint": "npm run eslint && npm run prettier -- --check && npm run swiftlint -- lint",
     "fmt": "npm run eslint -- --fix && npm run prettier -- --write && npm run swiftlint -- --fix --format",
-    "eslint": "eslint . --ext ts",
+    "eslint": "eslint .",
     "prettier": "prettier \"**/*.{css,html,ts,js,java}\" --plugin=prettier-plugin-java",
     "swiftlint": "node-swiftlint",
     "docgen": "docgen --api ZipPlugin --output-readme README.md --output-json dist/docs.json",
@@ -48,8 +49,8 @@
     "prepublishOnly": "npm run build",
     "prepare": "npm run build",
     "test": "jest",
-    "test:unit": "jest --testPathPattern='^(?!.*integration).*\\.test\\.ts$'",
-    "test:integration": "jest --testPathPattern='integration/.+\\.test\\.ts$'",
+    "test:unit": "jest --testPathIgnorePatterns=node_modules --testPathIgnorePatterns=__tests__/integration/",
+    "test:integration": "jest --testPathPatterns=__tests__/integration/",
     "test:watch": "jest --watch",
     "test:coverage": "jest --coverage",
     "test:ios": "cd ios && xcodebuild test -scheme Plugin -destination 'platform=iOS Simulator,name=iPhone 14'",
@@ -57,33 +58,30 @@
     "test:native": "npm run test:ios && npm run test:android"
   },
   "devDependencies": {
-    "@capacitor/android": "^8.0.2",
-    "@capacitor/core": "^8.0.2",
+    "@capacitor/android": "^9.2.1",
+    "@capacitor/core": "^9.2.1",
     "@capacitor/docgen": "^0.3.1",
-    "@capacitor/ios": "^8.0.2",
-    "@ionic/eslint-config": "^0.4.0",
+    "@capacitor/ios": "^9.2.1",
+    "@ionic/eslint-config": "^0.5.0",
     "@ionic/prettier-config": "^4.0.0",
     "@ionic/swiftlint-config": "^2.0.0",
     "@types/jest": "^30.0.0",
-    "@types/node": "^25.1.0",
-    "eslint": "^8.57.1",
-    "jest": "^30.2.0",
-    "prettier": "^3.8.1",
-    "prettier-plugin-java": "^0.3.2",
-    "rimraf": "^6.1.2",
-    "rollup": "^4.57.1",
+    "@types/node": "^26.6.12",
+    "eslint": "^10.17.0",
+    "jest": "^30.5.2",
+    "prettier": "^3.10.3",
+    "prettier-plugin-java": "^2.12.0",
+    "rimraf": "^6.1.7",
+    "rollup": "^5.2.1",
     "swiftlint": "^2.0.0",
-    "ts-jest": "^29.4.6",
-    "typescript": "^5.9.3"
+    "ts-jest": "^29.4.16",
+    "typescript": "~6.0.3"
   },
   "peerDependencies": {
-    "@capacitor/core": ">=6.0.0"
+    "@capacitor/core": ">=9.0.0"
   },
   "prettier": "@ionic/prettier-config",
   "swiftlint": "@ionic/swiftlint-config",
-  "eslintConfig": {
-    "extends": "@ionic/eslint-config/recommended"
-  },
   "capacitor": {
     "ios": {
       "src": "ios"

@@ -10,6 +10,12 @@ This plugin provides zip and unzip functionality for Capacitor applications:
 - **Android Implementation**: Leverages Java's built-in ZipInputStream/ZipOutputStream
 - **Platform Support**: iOS and Android (Web platform not supported)
 
+## Requirements
+
+- Capacitor 9 or later (for Capacitor 6 to 8, use `capa-zip@8`)
+- iOS 16.0 or later
+- Android 8.0 (API level 26) or later
+
 ## Install
 
 ```bash

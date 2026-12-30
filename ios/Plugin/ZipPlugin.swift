@@ -1,12 +1,24 @@
 import Foundation
 import Capacitor
+// The module is named ZipArchive with Swift Package Manager and SSZipArchive with CocoaPods
+#if canImport(ZipArchive)
+import ZipArchive
+#else
 import SSZipArchive
+#endif
 
 /**
  * Zip file manipulation plugin for Capacitor
  */
 @objc(ZipPlugin)
-public class ZipPlugin: CAPPlugin {
+public class ZipPlugin: CAPPlugin, CAPBridgedPlugin {
+    public let identifier = "ZipPlugin"
+    public let jsName = "Zip"
+    public let pluginMethods: [CAPPluginMethod] = [
+        CAPPluginMethod(name: "echo", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "zip", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "unzip", returnType: CAPPluginReturnPromise)
+    ]
     private let fileManager = FileManager.default
     
     override public func load() {
