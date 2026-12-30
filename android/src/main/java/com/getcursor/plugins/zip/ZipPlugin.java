@@ -13,7 +13,6 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
-import org.json.JSONException;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -25,6 +24,8 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
+import java.util.zip.ZipFile;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
@@ -71,8 +72,9 @@ public class ZipPlugin extends Plugin {
     private String getContentPathFromUri(Context context, Uri uri) throws Exception {
         try (Cursor cursor = context.getContentResolver().query(uri, null, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) {
-                String displayName = cursor.getString(cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME));
-                File tempFile = new File(context.getCacheDir(), displayName);
+                int nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                String displayName = nameColumn >= 0 ? cursor.getString(nameColumn) : null;
+                File tempFile = new File(context.getCacheDir(), toSafeFileName(displayName));
                 try (InputStream is = context.getContentResolver().openInputStream(uri);
                      FileOutputStream fos = new FileOutputStream(tempFile)) {
                     byte[] buffer = new byte[8192];
@@ -85,6 +87,15 @@ public class ZipPlugin extends Plugin {
             }
         }
         return null;
+    }
+
+    /**
+     * Reduces a display name to its last path segment. The name comes from another app's
+     * ContentProvider, so it may contain "../" to point outside the directory it is joined to.
+     */
+    private static String toSafeFileName(String displayName) {
+        String name = displayName == null ? "" : new File(displayName).getName();
+        return name.isEmpty() || name.equals(".") || name.equals("..") ? "file" : name;
     }
 
     private void addToZip(File file, String fileName, ZipOutputStream zos, byte[] buffer) throws IOException {
@@ -137,11 +148,31 @@ public class ZipPlugin extends Plugin {
             return;
         }
 
+        List<String> fileList = null;
+        if (filesArray != null) {
+            fileList = new ArrayList<>();
+            for (int i = 0; i < filesArray.length(); i++) {
+                Object file = filesArray.opt(i);
+                if (!(file instanceof String)) {
+                    // 文字列に変換すると存在しないファイルとして無視され、空のZIPで成功してしまうため、エラーにする
+                    call.reject("Error parsing files array: all elements must be strings");
+                    return;
+                }
+                fileList.add((String) file);
+            }
+        }
+
         try {
             File sourceFile = new File(sourcePath);
             if (!sourceFile.exists()) {
                 Log.e(TAG, "Source path does not exist: " + sourcePath);
                 call.reject("Source path does not exist");
+                return;
+            }
+            // 出力先を開いた時点で元のファイルが空になってしまうため、先に弾く
+            File destinationFile = new File(destinationPath).getCanonicalFile();
+            if (sourceFile.getCanonicalFile().equals(destinationFile)) {
+                call.reject("Source path and destination path must be different");
                 return;
             }
 
@@ -154,28 +185,18 @@ public class ZipPlugin extends Plugin {
             byte[] buffer = new byte[8192]; // Increased buffer size
 
             if (sourceFile.isDirectory()) {
-                List<String> fileList = new ArrayList<>();
-                if (filesArray != null) {
-                    try {
-                        // 特定のファイルのみを圧縮
-                        for (int i = 0; i < filesArray.length(); i++) {
-                            fileList.add(filesArray.getString(i));
+                if (fileList != null) {
+                    // 特定のファイルのみを圧縮(存在しないファイルと、出力先のZIPファイル自身は飛ばす)
+                    for (String filePath : fileList) {
+                        File file = new File(sourceFile, filePath);
+                        if (file.exists() && !file.getCanonicalFile().equals(destinationFile)) {
+                            addToZip(file, filePath, zos, buffer);
+                            processedSize += file.length();
                         }
-                        for (String filePath : fileList) {
-                            File file = new File(sourceFile, filePath);
-                            if (file.exists()) {
-                                addToZip(file, filePath, zos, buffer);
-                                processedSize += file.length();
-                            }
-                        }
-                    } catch (JSONException e) {
-                        Log.e(TAG, "Error parsing files array", e);
-                        call.reject("Error parsing files array: " + e.getMessage());
-                        return;
                     }
                 } else {
                     // ディレクトリ全体を圧縮
-                    addDirectoryToZip(sourceFile, "", zos, buffer);
+                    addDirectoryToZip(sourceFile, "", destinationFile, zos, buffer);
                 }
             } else {
                 // 単一ファイルの圧縮
@@ -200,6 +221,36 @@ public class ZipPlugin extends Plugin {
         }
     }
 
+    /**
+     * Resolves a zip entry against the destination directory, rejecting names such as "../evil.txt"
+     * that would escape it (Zip Slip). Android only rejects these itself on 14+ with targetSdk 34+.
+     */
+    private File resolveEntry(File destDir, ZipEntry entry) throws IOException {
+        File file = new File(destDir, entry.getName()).getCanonicalFile();
+        String destPrefix = destDir.getCanonicalPath() + File.separator;
+        String entryPath = file.getPath();
+        if (entry.isDirectory()) {
+            // A "./" entry is the destination directory itself, which is harmless
+            entryPath += File.separator;
+        }
+        if (!entryPath.startsWith(destPrefix)) {
+            throw new IOException("Zip entry is outside of the destination directory: " + entry.getName());
+        }
+        return file;
+    }
+
+    /**
+     * ZipInputStream treats data it cannot recognize as the end of the archive, so a damaged zip looks like
+     * one with fewer (or no) entries. Checks the count against the zip's own directory to detect that.
+     */
+    private static void verifyEntryCount(File zipFile, int entryCount) throws IOException {
+        try (ZipFile zip = new ZipFile(zipFile)) {
+            if (zip.size() != entryCount) {
+                throw new ZipException("Zip file is corrupted: read " + entryCount + " of " + zip.size() + " entries");
+            }
+        }
+    }
+
     @PluginMethod(returnType = PluginMethod.RETURN_PROMISE)
     public void unzip(PluginCall call) {
         String sourceFile = getFilePathFromUri(call.getString("sourceFile"));
@@ -218,60 +269,60 @@ public class ZipPlugin extends Plugin {
             }
 
             File destDir = new File(destinationPath);
+            byte[] buffer = new byte[8192]; // Increased buffer size
+
+            // First pass: validate entry names and calculate total uncompressed size.
+            // Nothing is written until every entry has been validated.
+            long totalSize = 0;
+            int entryCount = 0;
+            try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(new FileInputStream(zipFile)))) {
+                ZipEntry ze;
+                while ((ze = zis.getNextEntry()) != null) {
+                    resolveEntry(destDir, ze);
+                    entryCount++;
+                    // The size may be stored after the entry's data, so it is only known once the entry is closed
+                    zis.closeEntry();
+                    if (!ze.isDirectory() && ze.getSize() > 0) {
+                        totalSize += ze.getSize();
+                    }
+                }
+            }
+            verifyEntryCount(zipFile, entryCount);
+
             if (!destDir.exists() && !destDir.mkdirs()) {
                 call.reject("Could not create destination directory");
                 return;
             }
 
-            FileInputStream fis = new FileInputStream(zipFile);
-            ZipInputStream zis = new ZipInputStream(new BufferedInputStream(fis));
-            byte[] buffer = new byte[8192]; // Increased buffer size
-
-            // First pass: calculate total uncompressed size
-            long totalSize = 0;
-            ZipEntry ze;
-            while ((ze = zis.getNextEntry()) != null) {
-                if (!ze.isDirectory()) {
-                    totalSize += ze.getSize();
-                }
-                zis.closeEntry();
-            }
-            zis.close();
-
             // Second pass: actual extraction
-            fis = new FileInputStream(zipFile);
-            zis = new ZipInputStream(new BufferedInputStream(fis));
             long processedSize = 0;
+            try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(new FileInputStream(zipFile)))) {
+                ZipEntry ze;
+                while ((ze = zis.getNextEntry()) != null) {
+                    File newFile = resolveEntry(destDir, ze);
 
-            while ((ze = zis.getNextEntry()) != null) {
-                String fileName = ze.getName();
-                File newFile = new File(destDir, fileName);
+                    if (ze.isDirectory()) {
+                        newFile.mkdirs();
+                        continue;
+                    }
 
-                if (ze.isDirectory()) {
-                    newFile.mkdirs();
-                    continue;
+                    new File(newFile.getParent()).mkdirs();
+                    try (FileOutputStream fos = new FileOutputStream(newFile)) {
+                        int count;
+                        while ((count = zis.read(buffer)) != -1) {
+                            fos.write(buffer, 0, count);
+                            processedSize += count;
+
+                            // Notify progress
+                            JSObject progress = new JSObject();
+                            progress.put("loaded", processedSize);
+                            progress.put("total", totalSize);
+                            notifyListeners("zipProgress", progress);
+                        }
+                    }
+                    zis.closeEntry();
                 }
-
-                new File(newFile.getParent()).mkdirs();
-                FileOutputStream fos = new FileOutputStream(newFile);
-
-                int count;
-                while ((count = zis.read(buffer)) != -1) {
-                    fos.write(buffer, 0, count);
-                    processedSize += count;
-
-                    // Notify progress
-                    JSObject progress = new JSObject();
-                    progress.put("loaded", processedSize);
-                    progress.put("total", totalSize);
-                    notifyListeners("zipProgress", progress);
-                }
-
-                fos.close();
-                zis.closeEntry();
             }
-
-            zis.close();
 
             // Final progress update
             JSObject finalProgress = new JSObject();
@@ -287,14 +338,15 @@ public class ZipPlugin extends Plugin {
         }
     }
 
-    private void addDirectoryToZip(File directory, String parentPath, ZipOutputStream zos, byte[] buffer) throws IOException {
+    private void addDirectoryToZip(File directory, String parentPath, File destinationFile, ZipOutputStream zos, byte[] buffer) throws IOException {
         File[] files = directory.listFiles();
         if (files != null) {
             for (File file : files) {
                 String path = parentPath.isEmpty() ? file.getName() : parentPath + "/" + file.getName();
                 if (file.isDirectory()) {
-                    addDirectoryToZip(file, path, zos, buffer);
-                } else {
+                    addDirectoryToZip(file, path, destinationFile, zos, buffer);
+                } else if (!file.getCanonicalFile().equals(destinationFile)) {
+                    // 出力先のZIPファイル自身を含めると、書き込んだ分を読み続けて終わらなくなる
                     addToZip(file, path, zos, buffer);
                 }
             }
