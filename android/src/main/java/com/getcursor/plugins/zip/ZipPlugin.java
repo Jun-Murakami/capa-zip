@@ -200,6 +200,24 @@ public class ZipPlugin extends Plugin {
         }
     }
 
+    /**
+     * Resolves a zip entry against the destination directory, rejecting names such as "../evil.txt"
+     * that would escape it (Zip Slip). Android only rejects these itself on 14+ with targetSdk 34+.
+     */
+    private File resolveEntry(File destDir, ZipEntry entry) throws IOException {
+        File file = new File(destDir, entry.getName()).getCanonicalFile();
+        String destPrefix = destDir.getCanonicalPath() + File.separator;
+        String entryPath = file.getPath();
+        if (entry.isDirectory()) {
+            // A "./" entry is the destination directory itself, which is harmless
+            entryPath += File.separator;
+        }
+        if (!entryPath.startsWith(destPrefix)) {
+            throw new IOException("Zip entry is outside of the destination directory: " + entry.getName());
+        }
+        return file;
+    }
+
     @PluginMethod(returnType = PluginMethod.RETURN_PROMISE)
     public void unzip(PluginCall call) {
         String sourceFile = getFilePathFromUri(call.getString("sourceFile"));
@@ -218,60 +236,56 @@ public class ZipPlugin extends Plugin {
             }
 
             File destDir = new File(destinationPath);
+            byte[] buffer = new byte[8192]; // Increased buffer size
+
+            // First pass: validate entry names and calculate total uncompressed size.
+            // Nothing is written until every entry has been validated.
+            long totalSize = 0;
+            try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(new FileInputStream(zipFile)))) {
+                ZipEntry ze;
+                while ((ze = zis.getNextEntry()) != null) {
+                    resolveEntry(destDir, ze);
+                    if (!ze.isDirectory()) {
+                        totalSize += ze.getSize();
+                    }
+                    zis.closeEntry();
+                }
+            }
+
             if (!destDir.exists() && !destDir.mkdirs()) {
                 call.reject("Could not create destination directory");
                 return;
             }
 
-            FileInputStream fis = new FileInputStream(zipFile);
-            ZipInputStream zis = new ZipInputStream(new BufferedInputStream(fis));
-            byte[] buffer = new byte[8192]; // Increased buffer size
-
-            // First pass: calculate total uncompressed size
-            long totalSize = 0;
-            ZipEntry ze;
-            while ((ze = zis.getNextEntry()) != null) {
-                if (!ze.isDirectory()) {
-                    totalSize += ze.getSize();
-                }
-                zis.closeEntry();
-            }
-            zis.close();
-
             // Second pass: actual extraction
-            fis = new FileInputStream(zipFile);
-            zis = new ZipInputStream(new BufferedInputStream(fis));
             long processedSize = 0;
+            try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(new FileInputStream(zipFile)))) {
+                ZipEntry ze;
+                while ((ze = zis.getNextEntry()) != null) {
+                    File newFile = resolveEntry(destDir, ze);
 
-            while ((ze = zis.getNextEntry()) != null) {
-                String fileName = ze.getName();
-                File newFile = new File(destDir, fileName);
+                    if (ze.isDirectory()) {
+                        newFile.mkdirs();
+                        continue;
+                    }
 
-                if (ze.isDirectory()) {
-                    newFile.mkdirs();
-                    continue;
+                    new File(newFile.getParent()).mkdirs();
+                    try (FileOutputStream fos = new FileOutputStream(newFile)) {
+                        int count;
+                        while ((count = zis.read(buffer)) != -1) {
+                            fos.write(buffer, 0, count);
+                            processedSize += count;
+
+                            // Notify progress
+                            JSObject progress = new JSObject();
+                            progress.put("loaded", processedSize);
+                            progress.put("total", totalSize);
+                            notifyListeners("zipProgress", progress);
+                        }
+                    }
+                    zis.closeEntry();
                 }
-
-                new File(newFile.getParent()).mkdirs();
-                FileOutputStream fos = new FileOutputStream(newFile);
-
-                int count;
-                while ((count = zis.read(buffer)) != -1) {
-                    fos.write(buffer, 0, count);
-                    processedSize += count;
-
-                    // Notify progress
-                    JSObject progress = new JSObject();
-                    progress.put("loaded", processedSize);
-                    progress.put("total", totalSize);
-                    notifyListeners("zipProgress", progress);
-                }
-
-                fos.close();
-                zis.closeEntry();
             }
-
-            zis.close();
 
             // Final progress update
             JSObject finalProgress = new JSObject();

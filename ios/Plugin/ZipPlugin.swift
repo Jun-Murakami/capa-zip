@@ -67,7 +67,25 @@ public class ZipPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("Invalid file path")
             return
         }
-        
+
+        let files = call.getArray("files", String.self)
+        if files == nil, call.getArray("files") != nil {
+            // 指定なしとみなすとディレクトリ全体を圧縮してしまうため、エラーにする
+            call.reject("Error parsing files array: all elements must be strings")
+            return
+        }
+
+        // files は sourcePath がディレクトリのときだけ有効
+        var isDirectory: ObjCBool = false
+        if let files = files,
+           fileManager.fileExists(atPath: normalizedSourcePath, isDirectory: &isDirectory),
+           isDirectory.boolValue {
+            DispatchQueue.global(qos: .userInitiated).async {
+                self.zipFiles(files, in: normalizedSourcePath, to: normalizedDestPath, call: call)
+            }
+            return
+        }
+
         // 圧縮前に全体のサイズを計算
         let totalSize = calculateTotalSize(at: normalizedSourcePath)
         var processedSize: UInt64 = 0
@@ -112,6 +130,68 @@ public class ZipPlugin: CAPPlugin, CAPBridgedPlugin {
                 call.reject("Error creating zip file: \(error.localizedDescription)")
             }
         }
+    }
+
+    // 指定されたファイルだけを、directory からの相対パスを保ったまま圧縮
+    private func zipFiles(_ files: [String], in directory: String, to destinationPath: String, call: CAPPluginCall) {
+        var entries: [(name: String, path: String, size: UInt64)] = []
+        for name in files {
+            let path = (directory as NSString).appendingPathComponent(name)
+            var isDirectory: ObjCBool = false
+
+            // 存在しないファイルと、出力先のZIPファイル自身は飛ばす
+            guard path != destinationPath,
+                  fileManager.fileExists(atPath: path, isDirectory: &isDirectory) else {
+                continue
+            }
+            // SSZipArchiveはディレクトリを渡しても失敗せず空のエントリを書き込むため、先に弾く
+            if isDirectory.boolValue {
+                call.reject("Error creating zip file: \(name) is a directory")
+                return
+            }
+
+            let attrs = try? fileManager.attributesOfItem(atPath: path)
+            entries.append((name: name, path: path, size: attrs?[.size] as? UInt64 ?? 0))
+        }
+
+        let totalSize = entries.reduce(UInt64(0)) { $0 + $1.size }
+        var processedSize: UInt64 = 0
+
+        let archive = SSZipArchive(path: destinationPath)
+        guard archive.open() else {
+            call.reject("Failed to create zip file")
+            return
+        }
+
+        var success = true
+        for entry in entries {
+            success = archive.writeFile(atPath: entry.path,
+                                        withFileName: entry.name,
+                                        compressionLevel: -1,
+                                        password: nil,
+                                        aes: false)
+            if !success { break }
+
+            processedSize += entry.size
+            notifyListeners("zipProgress", data: [
+                "loaded": Int(processedSize),
+                "total": Int(totalSize)
+            ])
+        }
+
+        // 書き込みに失敗した場合も必ず閉じる
+        let closed = archive.close()
+        guard success, closed else {
+            call.reject("Failed to create zip file")
+            return
+        }
+
+        // 最終プログレス更新
+        notifyListeners("zipProgress", data: [
+            "loaded": Int(totalSize),
+            "total": Int(totalSize)
+        ])
+        call.resolve()
     }
 
     @objc func unzip(_ call: CAPPluginCall) {
